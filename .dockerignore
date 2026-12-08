@@ -1,0 +1,7 @@
+*
+!requirements.txt
+!silvi/
+!silvi/*.py
+!docs/
+!docs/*.xlsx
+!docs/*.docx

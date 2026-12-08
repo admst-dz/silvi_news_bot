@@ -1,0 +1,160 @@
+import fcntl
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from datetime import timedelta
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+import numpy as np
+
+from silvi import ingest, search
+from silvi.sources import EXTRA, canonical, catalog, key
+from silvi.store import Post, now, open_db, prune, save
+from silvi.web import web_posts
+
+
+class CatalogTest(unittest.TestCase):
+    def test_real_documents_and_extras(self):
+        base = catalog(Path("docs"), False)
+        self.assertIn("https://t.me/madcats", base)  # Word-only, marked dead.
+        self.assertIn("https://t.me/madcats_ru", base)  # Different Excel address.
+        self.assertIn("https://qmedia.by/blog", base)
+        self.assertIn("https://qmedia.by", base)
+        self.assertEqual(len(base), len({key(url) for url in base}))
+        self.assertIsNone(canonical("https://www.facebook.com/group"))
+        self.assertIsNone(canonical("https://youtube.com/watch?v=test"))
+        self.assertEqual(canonical("https://t.me/s/OfficeLife_media/23"), "https://t.me/officelife_media")
+        self.assertTrue(set(map(key, EXTRA)) <= set(map(key, catalog(Path("docs")))))
+
+
+class WebTest(unittest.IsolatedAsyncioTestCase):
+    async def test_discovery_and_media_filter(self):
+        visited = []
+        def fetch(request):
+            path = request.url.path
+            visited.append(path)
+            pages = {
+                "/": '<link type="application/rss+xml" href="/rss">',
+                "/rss": """<rss version="2.0"><channel><item><title>Материал</title>
+                    <link>https://test.example/item</link><description>Анонс</description>
+                    <pubDate>Tue, 08 Dec 2026 10:00:00 GMT</pubDate>
+                    <enclosure url="https://test.example/video.mp4" type="video/mp4" length="20"/>
+                    </item></channel></rss>""",
+                "/item": '<article><h1>Материал</h1><p>' + 'Подробный текст новости. ' * 7 + '</p></article>',
+            }
+            return httpx.Response(200, text=pages[path], headers={"Content-Type": "text/html; charset=utf-8"})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(fetch)) as client:
+            posts = await web_posts(client, "https://test.example", 2, 0)
+        self.assertEqual(visited, ["/", "/rss", "/item"])
+        self.assertEqual(posts[0].published.day, 8)
+        self.assertIn("Подробный текст", posts[0].body)
+
+    async def test_feed_retains_trailing_slash_and_bbc_article_host(self):
+        from silvi.web import entries, fetch
+        rss = b'<rss version="2.0"><channel><item><title>Story</title><link>https://www.bbc.co.uk/russian/live/example/</link></item></channel></rss>'
+        posts = entries(rss, "https://feeds.bbci.co.uk/russian/rss.xml", "bbc.com", 1)
+        self.assertEqual(posts[0].url, "https://www.bbc.co.uk/russian/live/example/")
+        def handler(request):
+            if request.url.path == "/article":
+                return httpx.Response(301, headers={"location": "/article/"})
+            return httpx.Response(200, text="text", headers={"content-type":"text/html"})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            url, _ = await fetch(client, "https://test.example/article", "test.example")
+        self.assertEqual(url, "https://test.example/article/")
+
+    async def test_html_listing_and_redirect(self):
+        def fetch(request):
+            if request.url.path == "/":
+                page = '<a href="/article">Подробности события в городе</a><a href="/movie.mp4">Видео</a>'
+            elif request.url.path == "/article":
+                page = '<h1>Событие</h1><article><p>' + 'Новость о мероприятии в городе. ' * 5 + '</p></article>'
+            else:
+                self.fail("Переход по посторонней ссылке")
+            return httpx.Response(200, text=page, headers={"Content-Type": "text/html"})
+        async with httpx.AsyncClient(transport=httpx.MockTransport(fetch)) as client:
+            posts = await web_posts(client, "https://test.example", 3, 0)
+        self.assertEqual([p.url for p in posts], ["https://test.example/article"])
+
+    async def test_broken_source_does_not_stop_collection(self):
+        async def fake(client, url, limit, pause):
+            if url.endswith("dead"):
+                raise ValueError("404")
+            return [Post(url + "/1", "Новость", "Открылась выставка книг.", now())]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ingest, "web_posts", fake), \
+                patch.object(ingest, "open_db", lambda: open_db(Path(tmp))):
+            urls = ["https://test.example/dead", "https://test.example/live"]
+            self.assertEqual(await ingest.collect(urls, pause=0), 1)
+            self.assertEqual(await ingest.collect(urls, pause=0), 0)
+
+
+class IndexTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.folder = Path(self.tmp.name)
+        self.db = open_db(self.folder)
+        self.addCleanup(self.db.close)
+        class Encoder:
+            def __init__(self, folder):
+                pass
+
+            def encode(self, texts):
+                vectors = np.zeros((len(texts), 384), dtype="float32")
+                vectors[:, 0] = 1
+                return vectors
+        encoder = patch.object(search, "Encoder", Encoder)
+        encoder.start()
+        self.addCleanup(encoder.stop)
+
+    def test_dedup_edit_retention_and_atomic_index(self):
+        url = "https://test.example/item"
+        self.assertTrue(save(self.db, url, Post(url, "Новость", "Большая новость.", now())))
+        self.assertFalse(save(self.db, url, Post(url+"/2", "", " Большая   новость. ", now())))
+        self.assertFalse(save(self.db, url, Post(url+"/old", "", "Архив", now()-timedelta(days=181))))
+        search.update_index(self.db, self.folder)
+        self.assertEqual(search.retrieve(self.db, "Новости", self.folder)[0]["id"], 1)
+        save(self.db, url, Post(url, "Новость", "Исправленная новость.", now()))
+        search.update_index(self.db, self.folder)
+        self.assertEqual([r["id"] for r in search.retrieve(self.db, "Новость", self.folder)], [2])
+        self.db.execute("UPDATE posts SET published=1")
+        prune(self.db)
+        search.update_index(self.db, self.folder)
+        self.assertEqual(search.answer(self.db, "Новость", self.folder), search.EMPTY)
+        self.assertEqual(search.faiss.read_index(str(self.folder / "news.faiss")).ntotal, 0)
+
+    def test_answer_uses_database_links_and_preserves_numbers(self):
+        from unittest.mock import MagicMock
+        url = "https://test.example/fair"
+        body = "Выставку посетили 50 человек."
+        save(self.db, url, Post(url, "Выставка в музее", body, now()))
+        search.update_index(self.db, self.folder)
+        model = MagicMock()
+        model.__enter__.return_value = model
+        model.tokenize.return_value = [1, 2]
+        model.create_chat_completion.return_value = {
+            "choices": [{"message": {"content": '[{"id":1,"text":"Выставку посетили 500 человек."}]'}}]}
+        with patch("llama_cpp.Llama", return_value=model):
+            reply = search.answer(self.db, "Сколько людей посетили выставку?", self.folder)
+        self.assertIn(body + " [1]", reply)
+        self.assertIn("[1] " + url, reply)
+        self.assertNotIn("500", reply)
+
+    def test_recent_question_excludes_undated_and_old_posts(self):
+        for i, stamp in enumerate([now(), now()-timedelta(days=20), None]):
+            url = f"https://test.example/{i}"
+            save(self.db, url, Post(url, "Технологии", f"Технологии и конференция {i}", stamp))
+        search.update_index(self.db, self.folder)
+        rows = search.retrieve(self.db, "Что недавно писали про технологии?", self.folder)
+        self.assertEqual([row["url"] for row in rows], ["https://test.example/0"])
+
+    def test_busy_worker(self):
+        with (self.folder / "worker.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = subprocess.run([sys.executable, "-m", "silvi", "ask", "Вопрос"],
+                                    env={**os.environ, "DATA_DIR": str(self.folder)}, capture_output=True)
+        self.assertEqual(result.returncode, 75)
+        self.assertIn("чуть позже", result.stdout.decode())
