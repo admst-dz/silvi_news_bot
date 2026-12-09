@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import sqlite3
 import sys
 from zoneinfo import ZoneInfo
 
@@ -9,10 +10,10 @@ from aiogram.filters import Command, CommandStart
 from aiogram.types import LinkPreviewOptions, Message
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
+from .store import recent_titles
+
 log = logging.getLogger(__name__)
-HELP = ("Задайте вопрос о публикациях из каналов и новостных сайтов. "
-        "Например, «Что пишут об ИИ в белорусском маркетинге?» "
-        "В ответе будут выдержки и ссылки на публикации.")
+HELP = "Задайте вопрос по собранным публикациям. В ответе будут краткий вывод и ссылки на источники."
 
 
 async def worker(action, text=None, timeout=None):
@@ -37,7 +38,13 @@ def dispatcher():
     @dp.message(CommandStart())
     @dp.message(Command("help"))
     async def help_user(message: Message):
-        await message.answer(HELP)
+        try:
+            titles = await asyncio.to_thread(recent_titles)
+        except sqlite3.Error:
+            log.warning("Не удалось прочитать свежие публикации", exc_info=True)
+            titles = []
+        recent = "\n\nСвежие темы в базе\n" + "\n".join(f"• {title}" for title in titles) if titles else ""
+        await message.answer(HELP + recent, link_preview_options=LinkPreviewOptions(is_disabled=True))
 
     @dp.message(F.text)
     async def respond(message: Message):

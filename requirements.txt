@@ -9,4 +9,5 @@ numpy==1.26.4
 faiss-cpu==1.10.0
 onnxruntime==1.20.1
 tokenizers==0.21.4
+snowballstemmer==3.0.1
 llama-cpp-python==0.3.16

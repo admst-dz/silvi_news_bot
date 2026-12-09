@@ -7,13 +7,17 @@ import sys
 from contextlib import closing
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .sources import catalog
 from .store import DATA, open_db, prune
 
 
 def source_list():
-    return catalog(Path(os.getenv("DOCS_DIR", "docs")), os.getenv("EXTRA_NEWS", "1") == "1")
+    sources = catalog(Path(os.getenv("DOCS_DIR", "docs")), os.getenv("EXTRA_NEWS", "1") == "1")
+    if os.getenv("TG_CHANNELS", "1") == "0":
+        return [url for url in sources if not url.startswith("https://t.me/")]
+    return sources
 
 
 def main():
@@ -24,7 +28,9 @@ def main():
     login_command = commands.add_parser("login")
     login_command.add_argument("--qr", action="store_true", help="Войти через QR-код в Telegram")
     ingest = commands.add_parser("ingest")
-    ingest.add_argument("--source", action="append", help="Точный URL из команды sources")
+    selection = ingest.add_mutually_exclusive_group()
+    selection.add_argument("--source", action="append", help="Точный URL из команды sources")
+    selection.add_argument("--article", action="append", help="Полная ссылка на статью сайта из каталога")
     ingest.add_argument("--limit", type=int, default=10, choices=range(1, 101), metavar="1..100")
     ask = commands.add_parser("ask")
     ask.add_argument("question", nargs="?", help="По умолчанию читает вопрос из stdin")
@@ -43,10 +49,16 @@ def main():
         return 0
     with (DATA / "worker.lock").open("a") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if args.action == "ask" else 0))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            print("Сейчас идёт обновление базы или обработка другого вопроса. Попробуйте чуть позже.")
-            return 75
+            if args.action == "ask":
+                print("Сейчас идёт обновление базы или обработка другого вопроса. Попробуйте чуть позже.")
+                return 75
+            if args.action == "login":
+                logging.error("Другая команда Silvi ещё работает. Дождитесь её завершения и повторите вход.")
+                return 75
+            logging.info("Команда %s ждёт завершения другой команды Silvi", args.action)
+            fcntl.flock(lock, fcntl.LOCK_EX)
         if args.action == "models":
             from .models import download
             download(DATA / "models")
@@ -61,11 +73,20 @@ def main():
                     if set(args.source) - set(urls):
                         parser.error("--source должен быть из каталога sources")
                     urls = list(dict.fromkeys(args.source))
+                if args.article:
+                    from .web import candidate
+                    allowed_domains = {urlsplit(url).hostname.removeprefix("www.") for url in urls
+                                       if not url.startswith("https://t.me/")}
+                    if any(not url.startswith(("https://", "http://")) or not any(
+                        candidate(url, url, domain) for domain in allowed_domains
+                    ) for url in args.article):
+                        parser.error("--article должен вести на веб-сайт из каталога sources")
+                    urls = list(dict.fromkeys(args.article))
                 handler = RotatingFileHandler(DATA / "ingest.log", maxBytes=5_000_000,
                                               backupCount=2, encoding="utf-8")
                 handler.setFormatter(logging.getLogger().handlers[0].formatter)
                 logging.getLogger().addHandler(handler)
-                asyncio.run(collect(urls, args.limit))
+                asyncio.run(collect(urls, args.limit, direct=bool(args.article)))
             from .search import update_index
             with closing(open_db()) as db:
                 prune(db)

@@ -17,6 +17,7 @@ from .store import Post
 log = logging.getLogger(__name__)
 MAX_BYTES = 2_500_000
 MEDIA = re.compile(r"\.(?:jpe?g|png|gif|webp|svg|mp[34]|m4[av]|wav|avi|mov|m3u8|pdf|zip|webm)(?:$|[?#])", re.I)
+DOMAIN_GROUPS = (("bbc.com", "bbc.co.uk"), ("dev.by", "devby.io"))
 
 
 def date(value):
@@ -42,7 +43,7 @@ def candidate(base, href, domain):
         return None
     if allowed:
         host = urlsplit(allowed).hostname
-        domains = (domain, "bbc.co.uk") if domain == "bbc.com" else (domain,)
+        domains = next((group for group in DOMAIN_GROUPS if domain in group), (domain,))
         if any(host == d or host.endswith("." + d) for d in domains):
             return url
     return None
@@ -97,7 +98,8 @@ def article(soup, url):
     meta = structured_article(soup)
     published = soup.select_one('meta[property="article:published_time"],meta[itemprop="datePublished"]')
     marked = bool(meta or published or soup.select_one('meta[property="og:type"][content="article"]'))
-    container = soup.select_one('[itemprop="articleBody"],.news-text,.news-entry__text,.article__body,.article__text')
+    container = soup.select_one(".article__body") or soup.select_one(
+        '[itemprop="articleBody"],.news-text,.news-entry__text,.article__text')
     if not container:
         articles = soup.find_all("article", limit=2)
         if len(articles) == 1:
@@ -107,6 +109,8 @@ def article(soup, url):
     body = meta.get("articleBody")
     if not isinstance(body, str) or len(body) < 70:
         paragraphs = container.select("p") if container else []
+        if container and not paragraphs:
+            paragraphs = container.select(".article__text")
         body = " ".join(p.get_text(" ", strip=True) for p in paragraphs if len(p.get_text(strip=True)) > 25)
     if len(body) < 70:
         return None
@@ -158,8 +162,14 @@ def article_links(soup, base, domain):
     yield from sorted(scores, key=scores.get, reverse=True)
 
 
-async def web_posts(client, source, limit, pause):
+async def web_posts(client, source, limit, pause, *, direct=False):
     domain = urlsplit(source).hostname.removeprefix("www.")
+    if direct:
+        final, raw = await fetch(client, source, domain)
+        post = article(BeautifulSoup(raw, "html.parser"), final)
+        if post is None:
+            raise ValueError("Не удалось извлечь текст статьи")
+        return [post]
     preferred = FEEDS.get(key(source))
     if preferred:
         try:

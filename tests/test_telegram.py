@@ -75,12 +75,14 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             captured.append(method.text)
             return message
         with patch.object(type(bot.session), "make_request", request), \
+                patch("silvi.bot.recent_titles", return_value=["Выставка в Минске"]), \
                 patch("silvi.bot.worker", AsyncMock(return_value="Результат [1]\n[1] https://example.org/n")) as worker:
             for i, content in enumerate([{"text":"/start"}, {"text":"/help"}, {"text":"Что нового?"}, {}]):
                 update = Update(update_id=i, message=message.model_copy(update=content))
                 await dp.feed_update(bot, update)
         self.assertEqual(captured[0], captured[1])
         self.assertIn("Задайте вопрос", captured[0])
+        self.assertIn("Выставка в Минске", captured[0])
         self.assertIn("https://example.org/n", captured[2])
         self.assertIn("текстом", captured[3])
         worker.assert_awaited_once_with("ask", "Что нового?", timeout=180)

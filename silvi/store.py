@@ -2,6 +2,7 @@ import hashlib
 import os
 import re
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -51,6 +52,17 @@ def open_db(folder=DATA):
 
 def cutoff():
     return int((now() - RETENTION).timestamp())
+
+
+def recent_titles(folder=DATA):
+    path = (folder / "news.sqlite3").resolve()
+    if not path.is_file():
+        return []
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
+        return [row[0] for row in db.execute("""
+            SELECT title FROM posts WHERE COALESCE(published,seen) >= ? AND title != ''
+            GROUP BY title ORDER BY MAX(published) DESC, MAX(seen) DESC, MAX(id) DESC LIMIT 3
+        """, (cutoff(),))]
 
 
 def save(db, source, post):

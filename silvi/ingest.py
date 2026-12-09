@@ -25,10 +25,16 @@ async def login(*, qr=False):
     client = telegram_client()
     try:
         if qr:
-            await client.connect()
-            account = await client.get_me()
+            log.info("Подключаемся к Telegram для входа по QR")
+            try:
+                async with asyncio.timeout(30):
+                    await client.connect()
+                    account = await client.get_me()
+                    token = await client.qr_login() if account is None else None
+            except TimeoutError:
+                raise SystemExit("Telegram не ответил за 30 секунд при подготовке QR-кода.") from None
             if account is None:
-                account = await login_with_qr(client)
+                account = await login_with_qr(client, token)
         else:
             try:
                 await client.start()
@@ -45,10 +51,9 @@ async def login(*, qr=False):
         await client.disconnect()
 
 
-async def login_with_qr(client):
+async def login_with_qr(client, token):
     from qrcode import QRCode
 
-    token = await client.qr_login()
     code = QRCode()
     code.add_data(token.url)
     print("В Telegram на телефоне откройте Настройки → Устройства → Подключить устройство.", flush=True)
@@ -95,7 +100,7 @@ def store_messages(db, url, messages):
     return count
 
 
-async def collect(sources, limit=10, pause=1.0):
+async def collect(sources, limit=10, pause=1.0, *, direct=False):
     count = 0
     errors_count = 0
     async with AsyncExitStack() as stack:
@@ -117,7 +122,8 @@ async def collect(sources, limit=10, pause=1.0):
             except Exception as exc:
                 log.warning("Telegram недоступен: %s", exc)
                 tg = None
-        for url in sources:
+        for position, url in enumerate(sources, 1):
+            log.info("Источник %d/%d: %s", position, len(sources), url)
             try:
                 if url.startswith("https://t.me/"):
                     if tg is None:
@@ -126,7 +132,7 @@ async def collect(sources, limit=10, pause=1.0):
                         continue
                     added = await asyncio.wait_for(collect_channel(tg, db, url, limit), 120)
                 else:
-                    posts = await asyncio.wait_for(web_posts(web, url, limit, pause), 180)
+                    posts = await asyncio.wait_for(web_posts(web, url, limit, pause, direct=direct), 180)
                     with db:
                         added = sum(save(db, url, post) for post in posts)
                 count += added

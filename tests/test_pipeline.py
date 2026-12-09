@@ -1,4 +1,5 @@
 import fcntl
+import json
 import os
 import subprocess
 import sys
@@ -79,8 +80,22 @@ class WebTest(unittest.IsolatedAsyncioTestCase):
             posts = await web_posts(client, "https://test.example", 3, 0)
         self.assertEqual([p.url for p in posts], ["https://test.example/article"])
 
+    async def test_article_with_div_paragraphs_can_be_imported_directly(self):
+        url = "https://test.example/news/1"
+        html = """<h1>Новости бизнеса</h1><div itemprop="articleBody">
+            <div class="article__text">В Минске открылась новая выставка продукции местных предприятий.</div>
+            <div class="article__text">В выставке участвовали десятки компаний из разных городов.</div>
+            </div><meta property="article:published_time" content="2026-12-09T10:00:00+03:00">"""
+        transport = httpx.MockTransport(lambda request: httpx.Response(
+            200, text=html, headers={"content-type": "text/html"}))
+        async with httpx.AsyncClient(transport=transport) as client:
+            posts = await web_posts(client, url, 1, 0, direct=True)
+        self.assertEqual(posts[0].url, url)
+        self.assertIn("десятки компаний", posts[0].body)
+        self.assertEqual(posts[0].published.day, 9)
+
     async def test_broken_source_does_not_stop_collection(self):
-        async def fake(client, url, limit, pause):
+        async def fake(client, url, limit, pause, *, direct=False):
             if url.endswith("dead"):
                 raise ValueError("404")
             return [Post(url + "/1", "Новость", "Открылась выставка книг.", now())]
@@ -139,9 +154,44 @@ class IndexTest(unittest.TestCase):
             "choices": [{"message": {"content": '[{"id":1,"text":"Выставку посетили 500 человек."}]'}}]}
         with patch("llama_cpp.Llama", return_value=model):
             reply = search.answer(self.db, "Сколько людей посетили выставку?", self.folder)
-        self.assertIn(body + " [1]", reply)
+        self.assertTrue(reply.startswith("Коротко\n" + body + " [1]"))
         self.assertIn("[1] " + url, reply)
         self.assertNotIn("500", reply)
+
+    def test_topic_must_match_before_article_can_be_cited(self):
+        sports = "https://test.example/sport"
+        save(self.db, sports, Post(sports, "Лучший гол сезона белорусской лиги",
+                                   "В белорусском чемпионате выбрали лучший гол сезона.", now()))
+        search.update_index(self.db, self.folder)
+        question = "Что пишут об ИИ в белорусском маркетинге?"
+        self.assertEqual(search.answer(self.db, question, self.folder), search.EMPTY)
+        wrong_country = "https://test.example/other-country"
+        save(self.db, wrong_country, Post(wrong_country, "ИИ в маркетинге Канады",
+                                           "Канадские компании используют ИИ в маркетинге.", now()))
+        relevant = "https://test.example/marketing"
+        save(self.db, relevant, Post(relevant, "ИИ в белорусском маркетинге",
+                                     "В белорусском маркетинге искусственный интеллект используют для анализа заявок.", now()))
+        search.update_index(self.db, self.folder)
+        self.assertEqual([row["url"] for row in search.retrieve(self.db, question, self.folder)], [relevant])
+
+    def test_answer_formats_supported_details_and_removes_question_echo(self):
+        from unittest.mock import MagicMock
+        url = "https://test.example/marketing"
+        title = "ИИ в белорусском маркетинге"
+        fact = "ИИ используют в белорусском маркетинге для анализа заявок."
+        detail = "В маркетинге компании применяют искусственный интеллект для проверки гипотез."
+        published = now()
+        save(self.db, url, Post(url, title, f"{fact} {detail}", published))
+        search.update_index(self.db, self.folder)
+        model = MagicMock()
+        model.tokenize.return_value = [1, 2]
+        model.create_chat_completion.return_value = {"choices": [{"message": {"content": json.dumps([
+            {"id": 2, "text": title}, {"id": 1, "text": fact}, {"id": 3, "text": detail},
+        ])}}]}
+        with patch("llama_cpp.Llama", return_value=model):
+            reply = search.answer(self.db, "Что пишут об ИИ в белорусском маркетинге?", self.folder)
+        day = published.astimezone(search.MINSK).strftime("%d.%m.%Y")
+        self.assertEqual(reply, f"Коротко\n{fact} [1]\n\nПодробности\n• {detail} [1]\n\nИсточники\n[1] {url} ({day})")
 
     def test_recent_question_excludes_undated_and_old_posts(self):
         for i, stamp in enumerate([now(), now()-timedelta(days=20), None]):
@@ -154,7 +204,12 @@ class IndexTest(unittest.TestCase):
     def test_busy_worker(self):
         with (self.folder / "worker.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            env = {**os.environ, "DATA_DIR": str(self.folder)}
             result = subprocess.run([sys.executable, "-m", "silvi", "ask", "Вопрос"],
-                                    env={**os.environ, "DATA_DIR": str(self.folder)}, capture_output=True)
+                                    env=env, capture_output=True, timeout=5)
+            login = subprocess.run([sys.executable, "-m", "silvi", "login", "--qr"],
+                                   env=env, capture_output=True, timeout=5)
         self.assertEqual(result.returncode, 75)
         self.assertIn("чуть позже", result.stdout.decode())
+        self.assertEqual(login.returncode, 75)
+        self.assertIn("Другая команда Silvi ещё работает", login.stderr.decode())
