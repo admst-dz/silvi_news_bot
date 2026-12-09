@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 from contextlib import AsyncExitStack, closing
+from getpass import getpass
 
 import httpx
 from telethon import TelegramClient, errors, types
@@ -20,15 +21,44 @@ def telegram_client():
                           connection_retries=1, request_retries=1, flood_sleep_threshold=0)
 
 
-async def login():
+async def login(*, qr=False):
     client = telegram_client()
     try:
-        await client.start()
-        if (await client.get_me()).bot:
+        if qr:
+            await client.connect()
+            account = await client.get_me()
+            if account is None:
+                account = await login_with_qr(client)
+        else:
+            try:
+                await client.start()
+            except ValueError as exc:
+                if str(exc) == 'You also need to provide a phone_code_hash.':
+                    raise SystemExit('Telegram не вернул идентификатор кода. Выполните login --qr.') from None
+                raise
+            account = await client.get_me()
+        if account.bot:
             await client.log_out()
             raise ValueError("Для чтения каналов нужен пользовательский аккаунт")
+        log.info("Пользовательская сессия Telegram сохранена")
     finally:
         await client.disconnect()
+
+
+async def login_with_qr(client):
+    from qrcode import QRCode
+
+    token = await client.qr_login()
+    code = QRCode()
+    code.add_data(token.url)
+    print("В Telegram на телефоне откройте Настройки → Устройства → Подключить устройство.", flush=True)
+    code.print_ascii(invert=True)
+    try:
+        return await token.wait()
+    except errors.SessionPasswordNeededError:
+        return await client.sign_in(password=getpass("Пароль двухэтапной проверки Telegram: "))
+    except TimeoutError:
+        raise SystemExit("QR-код истёк. Снова выполните login --qr и отсканируйте новый код.") from None
 
 
 async def collect_channel(client, db, url, limit):

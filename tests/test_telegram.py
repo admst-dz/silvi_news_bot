@@ -6,14 +6,40 @@ from unittest.mock import AsyncMock, patch
 
 from aiogram import Bot
 from aiogram.types import Chat, Message, Update, User
+from telethon.errors import SessionPasswordNeededError
 from telethon.tl.types import Channel
 
 from silvi.bot import dispatcher
-from silvi.ingest import collect_channel
+from silvi.ingest import collect_channel, login
 from silvi.store import now, open_db
 
 
 class TelegramTest(unittest.IsolatedAsyncioTestCase):
+    async def test_login_by_qr_and_two_factor_password(self):
+        account = SimpleNamespace(bot=False)
+        token = SimpleNamespace(url="tg://login?token=test", wait=AsyncMock(
+            side_effect=SessionPasswordNeededError(request=None)))
+        client = SimpleNamespace(connect=AsyncMock(), get_me=AsyncMock(return_value=None),
+                                 qr_login=AsyncMock(return_value=token),
+                                 sign_in=AsyncMock(return_value=account), disconnect=AsyncMock())
+        with patch("silvi.ingest.telegram_client", return_value=client), \
+                patch("silvi.ingest.getpass", return_value="test-password"), \
+                patch("builtins.print"), patch("qrcode.QRCode.print_ascii") as render:
+            await login(qr=True)
+        client.connect.assert_awaited_once()
+        render.assert_called_once_with(invert=True)
+        token.wait.assert_awaited_once()
+        client.sign_in.assert_awaited_once_with(password="test-password")
+        client.disconnect.assert_awaited_once()
+
+    async def test_missing_phone_hash_points_to_qr_login(self):
+        client = SimpleNamespace(start=AsyncMock(side_effect=ValueError(
+            "You also need to provide a phone_code_hash.")), disconnect=AsyncMock())
+        with patch("silvi.ingest.telegram_client", return_value=client):
+            with self.assertRaisesRegex(SystemExit, "login --qr"):
+                await login()
+        client.disconnect.assert_awaited_once()
+
     async def test_channel_cursor_includes_media_only_message(self):
         options = []
         channel = Channel(id=1, title="Канал", photo=None, date=now(), broadcast=True)

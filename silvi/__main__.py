@@ -19,8 +19,10 @@ def source_list():
 def main():
     parser = argparse.ArgumentParser(prog="python -m silvi")
     commands = parser.add_subparsers(dest="action", required=True)
-    for name in ("sources", "models", "login", "reindex", "bot"):
+    for name in ("sources", "models", "reindex", "bot"):
         commands.add_parser(name)
+    login_command = commands.add_parser("login")
+    login_command.add_argument("--qr", action="store_true", help="Войти через QR-код в Telegram")
     ingest = commands.add_parser("ingest")
     ingest.add_argument("--source", action="append", help="Точный URL из команды sources")
     ingest.add_argument("--limit", type=int, default=10, choices=range(1, 101), metavar="1..100")
@@ -50,7 +52,7 @@ def main():
             download(DATA / "models")
         elif args.action == "login":
             from .ingest import login
-            asyncio.run(login())
+            asyncio.run(login(qr=args.qr))
         elif args.action in ("reindex", "ingest"):
             if args.action == "ingest":
                 from .ingest import collect
